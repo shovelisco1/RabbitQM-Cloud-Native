@@ -1,0 +1,70 @@
+# Clúster RabbitMQ de 3 nodos con consola de administración.
+#
+# Levantar:   docker compose -f docker/docker-compose-rabbitmq.yml up -d
+# Detener:    docker compose -f docker/docker-compose-rabbitmq.yml down
+#
+# AMQP:        localhost:5672 (nodo 1), 5673 (nodo 2), 5674 (nodo 3)
+# Management:  http://localhost:15672  (usuario guest / guest)
+#
+# Los 3 nodos comparten la misma Erlang cookie y se descubren entre sí con
+# "classic_config" (ver rabbitmq/rabbitmq.conf), formando un único clúster.
+
+name: rabbitmq
+
+x-rabbit-comun: &rabbit-comun
+  image: rabbitmq:3.13-management
+  restart: unless-stopped
+  environment:
+    RABBITMQ_ERLANG_COOKIE: biblioteca-cookie-secreta
+    RABBITMQ_DEFAULT_USER: guest
+    RABBITMQ_DEFAULT_PASS: guest
+  healthcheck:
+    test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+    interval: 10s
+    timeout: 10s
+    retries: 10
+  networks:
+    - rabbit-net
+
+services:
+  rabbitmq1:
+    <<: *rabbit-comun
+    container_name: rabbitmq1
+    hostname: rabbitmq1
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro
+      - rabbitmq1-data:/var/lib/rabbitmq
+
+  rabbitmq2:
+    <<: *rabbit-comun
+    container_name: rabbitmq2
+    hostname: rabbitmq2
+    ports:
+      - "5673:5672"
+      - "15673:15672"
+    volumes:
+      - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro
+      - rabbitmq2-data:/var/lib/rabbitmq
+
+  rabbitmq3:
+    <<: *rabbit-comun
+    container_name: rabbitmq3
+    hostname: rabbitmq3
+    ports:
+      - "5674:5672"
+      - "15674:15672"
+    volumes:
+      - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-cluster.conf:ro
+      - rabbitmq3-data:/var/lib/rabbitmq
+
+networks:
+  rabbit-net:
+    name: rabbit-net
+
+volumes:
+  rabbitmq1-data:
+  rabbitmq2-data:
+  rabbitmq3-data:

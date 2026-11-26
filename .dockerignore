@@ -1,0 +1,8 @@
+target/
+docker/
+*.log
+.git/
+.idea/
+.vscode/
+*.iml
+README.md
