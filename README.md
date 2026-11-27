@@ -15,14 +15,44 @@ sistema **Tu Libro Online**. También incluye los `docker-compose` de toda la in
 # Clúster RabbitMQ (3 nodos) -> http://localhost:15672 (guest/guest)
 docker compose -f docker/docker-compose-rabbitmq.yml up -d
 
-# Kafka: Zookeeper + 3 brokers (localhost:9092, 9093, 9094)
+# Kafka: 3 Zookeeper (ensemble) + 3 brokers (localhost:9092, 9093, 9094)
 docker compose -f docker/docker-compose-kafka.yml up -d
 
 # Kafka-UI -> http://localhost:8090
 docker compose -f docker/docker-compose-kafka-ui.yml up -d
 ```
 
-Para verificar el clúster RabbitMQ: `docker exec rabbitmq1 rabbitmqctl cluster_status`.
+Verificaciones útiles:
+
+```bash
+# Clúster RabbitMQ: deben aparecer los 3 nodos en "Running Nodes"
+docker exec rabbitmq1 rabbitmqctl cluster_status
+
+# Ensemble Zookeeper: un nodo "leader" y dos "follower"
+for z in zookeeper1 zookeeper2 zookeeper3; do docker exec $z bash -c "echo srvr | nc localhost 2181 | grep Mode"; done
+
+# Brokers registrados en Zookeeper: [1, 2, 3]
+docker exec kafka1 zookeeper-shell zookeeper1:2181 ls /brokers/ids
+
+# Tópicos con particiones, líder, réplicas e ISR
+docker exec kafka1 kafka-topics --bootstrap-server kafka1:29092 --describe
+
+# Offsets y lag de un consumer group
+docker exec kafka1 kafka-consumer-groups --bootstrap-server kafka1:29092 --describe --group biblioteca-notificaciones
+```
+
+### Arquitectura Kafka y tolerancia a fallos
+
+| Componente | Cantidad | Rol | Si se cae uno |
+|---|---|---|---|
+| Zookeeper | 3 (ensemble) | Guarda los metadatos del clúster: brokers vivos, controlador, configuración de tópicos. Decide por **quórum** (mayoría) | Quedan 2 de 3 (mayoría), se elige un nuevo líder y el clúster sigue |
+| Broker Kafka | 3 | Almacena las particiones y atiende a productores y consumidores | Cada partición tiene réplicas en los otros brokers: una réplica del ISR pasa a ser líder |
+
+Con `replication.factor=3`, `min.insync.replicas=2` y `acks=all`, cada evento se
+confirma cuando está escrito en al menos 2 brokers: el sistema tolera la caída de 1
+broker y de 1 Zookeeper **sin perder datos ni detener el servicio**.
+`unclean.leader.election.enable=false` impide que una réplica desactualizada pase a ser
+líder (se prioriza la consistencia).
 
 ## 2. Ejecutar el microservicio
 
@@ -96,14 +126,15 @@ configuración inválida → 400, Kafka no disponible → 503.
                                                               ├► [biblioteca-auditoria]
                                                               └► [biblioteca-analitica] ◄── este servicio
                      fallos tras reintentos ─► *.DLT ─► [biblioteca-dlt-monitor] (log + /api/eventos/fallidos)
- prestar           ─► RabbitMQ biblioteca.exchange ─► libros.eventos (DLQ: libros.eventos.dlq)   (sin cambios)
+ prestar/devolver   ─► RabbitMQ biblioteca.exchange (direct) ─► libros.prestamos.cola / libros.devoluciones.cola (+DLQ)
+ todas las acciones ─► RabbitMQ biblioteca.topic (topic, libro.#) ─► libros.notificaciones.cola (+DLQ)
 ```
 
 **Por qué Kafka complementa a RabbitMQ:** RabbitMQ sigue resolviendo la mensajería
 punto a punto (una cola, un consumidor, DLQ). Kafka agrega un **log de eventos
 persistente y reprocesable**: varios consumer groups leen el mismo flujo de forma
 independiente (notificaciones, auditoría, analítica) y pueden volver a leerlo
-reseteando offsets. Las integraciones existentes con RabbitMQ no se modificaron.
+reseteando offsets. RabbitMQ y Kafka funcionan en paralelo: un fallo en uno no afecta al otro.
 
 | Tópico | Particiones | Réplicas | Política | Justificación |
 |---|---|---|---|---|

@@ -1,29 +1,64 @@
-# Arquitectura Kafka: 1 Zookeeper + 3 brokers.
+# Arquitectura Kafka: ensemble de 3 nodos Zookeeper + 3 brokers.
 #
 # Levantar:   docker compose -f docker/docker-compose-kafka.yml up -d
 # Detener:    docker compose -f docker/docker-compose-kafka.yml down
 #
-# Puertos expuestos al host (para los microservicios Spring Boot):
-#   kafka1 -> localhost:9092   kafka2 -> localhost:9093   kafka3 -> localhost:9094
-# Dentro de la red docker los brokers se comunican por kafka1:29092, kafka2:29092, kafka3:29092.
+# Tolerancia a fallos:
+#  - Zookeeper (3 nodos): guarda los metadatos del clúster (brokers vivos, controlador,
+#    configuración de tópicos). Funciona por quórum: con 3 nodos sigue operando si cae 1
+#    (quedan 2 de 3 = mayoría). Con un solo Zookeeper, su caída detendría al clúster.
+#  - Brokers (3): almacenan las particiones. Con replication.factor=3 cada partición tiene
+#    una copia en cada broker; si cae el líder, Zookeeper/controlador elige otro líder
+#    entre las réplicas sincronizadas (ISR) y el servicio continúa.
 #
-# En un servidor (por ejemplo una EC2 en AWS) definir KAFKA_HOST con la IP/DNS pública
-# para que los clientes externos reciban la dirección correcta:
-#   KAFKA_HOST=ec2-x-x-x-x.compute-1.amazonaws.com docker compose -f docker/docker-compose-kafka.yml up -d
+# Puertos expuestos al host:
+#   kafka1 -> 9092   kafka2 -> 9093   kafka3 -> 9094
+#   zookeeper1 -> 2181   zookeeper2 -> 2182   zookeeper3 -> 2183
+# Dentro de la red docker: kafka1:29092, kafka2:29092, kafka3:29092.
+#
+# En un servidor (EC2) definir KAFKA_HOST con la IP privada de la máquina para que los
+# microservicios de otras instancias reciban la dirección correcta:
+#   KAFKA_HOST=172.31.x.x docker compose -f docker/docker-compose-kafka.yml up -d
 
 name: kafka
+
+x-zookeeper-comun: &zookeeper-comun
+  image: confluentinc/cp-zookeeper:7.9.0
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD-SHELL", "cub zk-ready localhost:2181 5"]
+    interval: 10s
+    timeout: 10s
+    retries: 12
+  networks:
+    - kafka-net
+
+x-zookeeper-env: &zookeeper-env
+  ZOOKEEPER_CLIENT_PORT: 2181
+  ZOOKEEPER_TICK_TIME: 2000
+  ZOOKEEPER_INIT_LIMIT: 10
+  ZOOKEEPER_SYNC_LIMIT: 5
+  # Los 3 miembros del ensemble (puerto 2888: sincronización, 3888: elección de líder)
+  ZOOKEEPER_SERVERS: "zookeeper1:2888:3888;zookeeper2:2888:3888;zookeeper3:2888:3888"
+  ZOOKEEPER_4LW_COMMANDS_WHITELIST: "srvr,stat,ruok,mntr"
+  KAFKA_HEAP_OPTS: "-Xms128m -Xmx256m"
 
 x-kafka-comun: &kafka-comun
   image: confluentinc/cp-kafka:7.9.0
   restart: unless-stopped
   depends_on:
-    zookeeper:
+    zookeeper1:
+      condition: service_healthy
+    zookeeper2:
+      condition: service_healthy
+    zookeeper3:
       condition: service_healthy
   networks:
     - kafka-net
 
 x-kafka-env: &kafka-env
-  KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+  # Los brokers se registran en el ensemble completo (si cae un Zookeeper usan los otros)
+  KAFKA_ZOOKEEPER_CONNECT: zookeeper1:2181,zookeeper2:2181,zookeeper3:2181
   KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
   KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
   # Replicación por defecto del clúster
@@ -31,38 +66,63 @@ x-kafka-env: &kafka-env
   KAFKA_MIN_INSYNC_REPLICAS: 2
   KAFKA_NUM_PARTITIONS: 3
   KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: 10
   KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
   KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  # Si un broker se cae y vuelve, recupera el liderazgo de sus particiones
+  KAFKA_AUTO_LEADER_REBALANCE_ENABLE: "true"
+  # Nunca elegir como líder una réplica desactualizada (prioriza consistencia)
+  KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
   # Los tópicos los crean los microservicios / el administrador, no automáticamente
   KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
   KAFKA_DELETE_TOPIC_ENABLE: "true"
   # Retención por defecto (los tópicos la sobrescriben con su propia configuración)
   KAFKA_LOG_RETENTION_HOURS: 168
   KAFKA_LOG_CLEANER_ENABLE: "true"
+  # Índices más chicos: reduce el espacio en disco reservado por partición
+  KAFKA_LOG_INDEX_SIZE_MAX_BYTES: 1048576
   KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 3000
   KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
 
 services:
-  zookeeper:
-    image: confluentinc/cp-zookeeper:7.9.0
-    container_name: zookeeper
-    restart: unless-stopped
-    environment:
-      ZOOKEEPER_CLIENT_PORT: 2181
-      ZOOKEEPER_TICK_TIME: 2000
-      KAFKA_HEAP_OPTS: "-Xms128m -Xmx256m"
+  zookeeper1:
+    <<: *zookeeper-comun
+    container_name: zookeeper1
+    hostname: zookeeper1
     ports:
       - "2181:2181"
+    environment:
+      <<: *zookeeper-env
+      ZOOKEEPER_SERVER_ID: 1
     volumes:
-      - zookeeper-data:/var/lib/zookeeper/data
-      - zookeeper-log:/var/lib/zookeeper/log
-    healthcheck:
-      test: ["CMD-SHELL", "echo ruok | nc localhost 2181 | grep imok || cub zk-ready localhost:2181 5"]
-      interval: 10s
-      timeout: 10s
-      retries: 10
-    networks:
-      - kafka-net
+      - zookeeper1-data:/var/lib/zookeeper/data
+      - zookeeper1-log:/var/lib/zookeeper/log
+
+  zookeeper2:
+    <<: *zookeeper-comun
+    container_name: zookeeper2
+    hostname: zookeeper2
+    ports:
+      - "2182:2181"
+    environment:
+      <<: *zookeeper-env
+      ZOOKEEPER_SERVER_ID: 2
+    volumes:
+      - zookeeper2-data:/var/lib/zookeeper/data
+      - zookeeper2-log:/var/lib/zookeeper/log
+
+  zookeeper3:
+    <<: *zookeeper-comun
+    container_name: zookeeper3
+    hostname: zookeeper3
+    ports:
+      - "2183:2181"
+    environment:
+      <<: *zookeeper-env
+      ZOOKEEPER_SERVER_ID: 3
+    volumes:
+      - zookeeper3-data:/var/lib/zookeeper/data
+      - zookeeper3-log:/var/lib/zookeeper/log
 
   kafka1:
     <<: *kafka-comun
@@ -111,8 +171,12 @@ networks:
     name: kafka-net
 
 volumes:
-  zookeeper-data:
-  zookeeper-log:
+  zookeeper1-data:
+  zookeeper1-log:
+  zookeeper2-data:
+  zookeeper2-log:
+  zookeeper3-data:
+  zookeeper3-log:
   kafka1-data:
   kafka2-data:
   kafka3-data:
